@@ -1,0 +1,446 @@
+#include "chassis.h"
+#include "robot_def.h"
+#include "dji_motor.h"
+#include "dm_imu.h"
+#include "super_cap.h"
+#include "message_center.h"
+#include "referee_task.h"
+#include "ins_task.h"
+#include "general_def.h"
+#include "bsp_dwt.h"
+#include "referee_UI.h"
+#include "arm_math.h"
+#include "buzzer.h"
+/* 根据robot_def.h中的macro自动计算的参数 */
+#define HALF_WHEEL_BASE (WHEEL_BASE / 2.0f)     // 半轴距
+#define HALF_TRACK_WIDTH (TRACK_WIDTH / 2.0f)   // 半轮距
+#define PERIMETER_WHEEL (RADIUS_WHEEL * 2 * PI) // 轮子周长
+
+/* 底盘应用包含的模块和信息存储,底盘是单例模式,因此不需要为底盘建立单独的结构体 */
+#ifdef CHASSIS_BOARD // 如果是底盘板,使用板载IMU获取底盘转动角速度
+#include "can_comm.h"
+#include "ins_task.h"
+static CANCommInstance *chasiss_can_comm_1; // 双板通信CAN comm
+static CANCommInstance *chasiss_can_comm_2; // 双板通信CAN comm
+static CANCommInstance *chasiss_can_comm_3; // 双板通信CAN comm
+static CANCommInstance *yaw_can_comm; // 双板通信CAN comm
+attitude_t *Chassis_IMU_data;
+imu_t *DM_imu_data;
+#endif // CHASSIS_BOARD
+#ifdef ONE_BOARD
+
+static Publisher_t *chassis_pub;                    // 用于发布底盘的数据
+static Subscriber_t *chassis_sub;                   // 用于订阅底盘的控制命令
+static Subscriber_t *chassis_power_sub;         // 用于订阅底盘的反馈数据
+#endif                                              // !ONE_BOARD
+float real_wz;
+static Chassis_Ctrl_Cmd_s_1 chassis_cmd_recv_1;         // 底盘接收到的控制命令
+static Chassis_Ctrl_Cmd_s_2 chassis_cmd_recv_2;         // 底盘接收到的控制命令
+static Chassis_Ctrl_Cmd_s_3 chassis_cmd_recv_3;         // 底盘接收到的控制命令
+static Yaw_Ctrl_Cmd_s yaw_cmd_recv;      // 发送给yaw应用的信息
+static Chassis_Power_Data_s chassis_power_recv;
+static Chassis_Upload_Data_s chassis_feedback_data; // 底盘回传的反馈数据
+static float yaw,yaw_spd;
+static referee_info_t *referee_data;       // 用于获取裁判系统的数据
+static Referee_Interactive_info_t ui_data; // UI数据，将底盘中的数据传入此结构体的对应变量中，UI会自动检测是否变化，对应显示UI
+
+static SuperCapInstance *cap;                                       // 超级电容
+static DJIMotorInstance *motor_lf, *motor_rf, *motor_lb, *motor_rb,*yaw_motor; // left right forward back
+static attitude_t gimbal_IMU_data;
+static PIDInstance chassis_follow_to_yaw_pid;
+static BuzzzerInstance *buzzerc;
+static Subscriber_t *gimbal_feed_sub;          // 云台反馈信息订阅者
+static Gimbal_Upload_Data_s gimbal_fetch_data; // 从云台获取的反馈信息
+
+/* 用于自旋变速策略的时间变量 */
+// static float t;
+
+/* 私有函数计算的中介变量,设为静态避免参数传递的开销 */
+static float chassis_vx, chassis_vy;     // 将云台系的速度投影到底盘
+static float vt_lf, vt_rf, vt_lb, vt_rb; // 底盘速度解算后的临时输出,待进行限幅
+
+void ChassisInit()
+{
+    // 四个轮子的参数一样,改tx_id和反转标志位即可
+    yaw_cmd_recv.YawTotalAngle = 0;
+    yaw_cmd_recv.YawSPD = 0;
+    Motor_Init_Config_s chassis_motor_config = {
+        .can_init_config.can_handle = &hcan1,
+        .controller_param_init_config = {
+            .speed_PID = {
+                .Kp = 10, // 4.5
+                .Ki = 0,  // 0
+                .Kd = 0,  // 0
+                .IntegralLimit = 3000,
+                .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
+                .MaxOut = 12000,
+                .MaxOut_ = -12000},
+            .current_PID = {
+                .Kp = 0.5, // 0.4
+                .Ki = 0,   // 0
+                .Kd = 0,
+                .IntegralLimit = 3000,
+                .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
+                .MaxOut = 3000,
+                .MaxOut_ = -3000
+            },
+        },
+        .controller_setting_init_config = {
+            .angle_feedback_source = MOTOR_FEED,
+            .speed_feedback_source = MOTOR_FEED,
+            .outer_loop_type = SPEED_LOOP,
+            .close_loop_type = SPEED_LOOP | CURRENT_LOOP,
+        },
+        .motor_type = M3508,
+    };
+    //YAW轴电机
+    Motor_Init_Config_s yaw_config = {
+        .can_init_config = {
+            .can_handle = &hcan1,
+            .tx_id = 2,
+        },
+        .controller_param_init_config = {
+            .angle_PID = {
+                .Kp = 5,// 50
+                .Ki = 0,
+                .Kd = 0.32,  //4
+                .DeadBand = 0.05, 
+                .Derivative_LPF_RC = 0.003,
+                .Output_LPF_RC = 0.02,
+                .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
+                .IntegralLimit = 100,
+                .MaxOut = 500,
+                .MaxOut_ = -500
+            },
+            .speed_PID = {
+                .Kp = 130, // 50
+                .Ki = 0, // 200
+                .Kd = -20,
+                .Output_LPF_RC = 0.005,
+                .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement | PID_OutputFilter,
+                .IntegralLimit = 3000,
+                .MaxOut = 30000,
+                .MaxOut_ = -30000
+            },
+            .other_angle_feedback_ptr = &yaw,
+            .other_speed_feedback_ptr = &yaw_spd, //&rotate_compensator,
+            .speed_feedforward_ptr = &real_wz
+        },
+        .controller_setting_init_config = {
+            .angle_feedback_source = OTHER_FEED,
+            .speed_feedback_source = OTHER_FEED,
+            .outer_loop_type = ANGLE_LOOP,
+            .close_loop_type = ANGLE_LOOP | SPEED_LOOP,
+            .motor_reverse_flag = MOTOR_DIRECTION_NORMAL,
+            .feedforward_flag = SPEED_FEEDFORWARD,
+        },
+        .motor_type = GM6020};
+
+    //  @todo: 当前还没有设置电机的正反转,仍然需要手动添加reference的正负号,需要电机module的支持,待修改.
+
+    PID_Init_Config_s chassis_follow_to_yaw_config = {
+        .Kp = 50,
+        .Ki = 0,
+        .Kd = 5,
+        .Derivative_LPF_RC = 0,
+        .IntegralLimit = 3000,
+        .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement | PID_DerivativeFilter,
+        .MaxOut = 15000,
+        .MaxOut_ = -15000,
+        .DeadBand = 3};
+
+    PIDInit(&chassis_follow_to_yaw_pid, &chassis_follow_to_yaw_config);
+
+    chassis_motor_config.can_init_config.tx_id = 1;
+    chassis_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_REVERSE;
+    motor_lf = DJIMotorInit(&chassis_motor_config);
+
+    chassis_motor_config.can_init_config.tx_id = 2;
+    chassis_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_REVERSE;
+    motor_rf = DJIMotorInit(&chassis_motor_config);
+
+    chassis_motor_config.can_init_config.tx_id = 4;
+    chassis_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_REVERSE;
+    motor_lb = DJIMotorInit(&chassis_motor_config);
+
+    chassis_motor_config.can_init_config.tx_id = 3;
+    chassis_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_REVERSE;
+    motor_rb = DJIMotorInit(&chassis_motor_config);
+
+    yaw_motor = DJIMotorInit(&yaw_config);
+
+    referee_data = UITaskInit(&huart1, &ui_data); // 裁判系统初始化,会同时初始化UI
+
+    SuperCap_Init_Config_s cap_conf = {
+        .can_config = {
+            .can_handle = &hcan1,
+            .tx_id = 0x210, // 超级电容默认接收id
+            .rx_id = 0x211, // 超级电容默认发送id,注意tx和rx在其他人看来是反的
+        }};
+    cap = SuperCapInit(&cap_conf); // 超级电容初始化
+
+    // 发布订阅初始化,如果为双板,则需要can comm来传递消息
+#ifdef CHASSIS_BOARD
+    Chassis_IMU_data = INS_Init(); // 底盘IMU初始化
+    CAN_Init_Config_s DM_imu_conf ={
+        .can_handle = &hcan3,
+            .tx_id = 0x311,
+            .rx_id = 0x313,
+    };
+    DM_imu_data=imu_init(&DM_imu_conf);
+    /*Chassis_IMU_data->Accel[0]=DM_imu_data->accel[0];
+    Chassis_IMU_data->Accel[1]=DM_imu_data->accel[1];
+    Chassis_IMU_data->Accel[2]=DM_imu_data->accel[2];
+    Chassis_IMU_data->Gyro[0]=DM_imu_data->gyro[0];
+    Chassis_IMU_data->Gyro[1]=DM_imu_data->gyro[1];
+    Chassis_IMU_data->Gyro[2]=DM_imu_data->gyro[2];
+    Chassis_IMU_data->Pitch=DM_imu_data->pitch;
+    Chassis_IMU_data->Roll=DM_imu_data->roll;
+    Chassis_IMU_data->Yaw=DM_imu_data->yaw;*/
+
+    CANComm_Init_Config_s comm_conf_1 = {
+        .can_config = {
+            .can_handle = &hcan2,
+            .tx_id = 0x311,
+            .rx_id = 0x312,
+        },
+        .recv_data_len = sizeof(Chassis_Ctrl_Cmd_s_1),
+        .send_data_len = sizeof(Chassis_Upload_Data_s),
+    };
+    chasiss_can_comm_1 = CANCommInit(&comm_conf_1); // can comm初始化
+    CANComm_Init_Config_s comm_conf_2 = {
+        .can_config = {
+            .can_handle = &hcan2,
+            .tx_id = 0x315,
+            .rx_id = 0x316,
+        },
+        .recv_data_len = sizeof(Chassis_Ctrl_Cmd_s_2),
+        .send_data_len = 0,
+    };
+    chasiss_can_comm_2 = CANCommInit(&comm_conf_2); // can comm初始化
+    CANComm_Init_Config_s comm_conf_3 = {
+        .can_config = {
+            .can_handle = &hcan2,
+            .tx_id = 0x317,
+            .rx_id = 0x318,
+        },
+        .recv_data_len = sizeof(Chassis_Ctrl_Cmd_s_3),
+        .send_data_len = 0,
+    };
+    chasiss_can_comm_3 = CANCommInit(&comm_conf_3); // can comm初始化
+
+    CANComm_Init_Config_s comm_conf_yaw = {
+        .can_config = {
+            .can_handle = &hcan2,
+            .tx_id = 0x313,
+            .rx_id = 0x314,
+        },
+        .recv_data_len = sizeof(Yaw_Ctrl_Cmd_s),
+        .send_data_len = 0,
+    };
+    yaw_can_comm = CANCommInit(&comm_conf_yaw);
+#endif                                          // CHASSIS_BOARD
+
+    Buzzer_config_s buzzer = {
+        .alarm_level = ALARM_LEVEL_HIGH,
+        .loudness = 0,
+        .octave = OCTAVE_2,
+    };
+    buzzerc = BuzzerRegister(&buzzer);
+#ifdef ONE_BOARD // 单板控制整车,则通过pubsub来传递消息
+    chassis_sub = SubRegister("chassis_cmd", sizeof(Chassis_Ctrl_Cmd_s));
+    chassis_power_sub = SubRegister("power_cmd", sizeof(Chassis_Power_Data_s));
+    chassis_pub = PubRegister("chassis_feed", sizeof(Chassis_Upload_Data_s));
+    gimbal_feed_sub = SubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
+#endif // ONE_BOARD
+}
+
+#define LF_CENTER ((HALF_TRACK_WIDTH + CENTER_GIMBAL_OFFSET_X + HALF_WHEEL_BASE - CENTER_GIMBAL_OFFSET_Y) * DEGREE_2_RAD)
+#define RF_CENTER ((HALF_TRACK_WIDTH - CENTER_GIMBAL_OFFSET_X + HALF_WHEEL_BASE - CENTER_GIMBAL_OFFSET_Y) * DEGREE_2_RAD)
+#define LB_CENTER ((HALF_TRACK_WIDTH + CENTER_GIMBAL_OFFSET_X + HALF_WHEEL_BASE + CENTER_GIMBAL_OFFSET_Y) * DEGREE_2_RAD)
+#define RB_CENTER ((HALF_TRACK_WIDTH - CENTER_GIMBAL_OFFSET_X + HALF_WHEEL_BASE + CENTER_GIMBAL_OFFSET_Y) * DEGREE_2_RAD)
+/**
+ * @brief 计算每个轮毂电机的输出,正运动学解算
+ *        用宏进行预替换减小开销,运动解算具体过程参考教程
+ */
+static void MecanumCalculate()
+{
+    vt_lf = -chassis_vx - chassis_vy - chassis_cmd_recv_2.wz * LF_CENTER;
+    vt_rf = -chassis_vx + chassis_vy - chassis_cmd_recv_2.wz * RF_CENTER;
+    vt_lb = chassis_vx - chassis_vy - chassis_cmd_recv_2.wz * LB_CENTER;
+    vt_rb = chassis_vx + chassis_vy - chassis_cmd_recv_2.wz * RB_CENTER;
+}
+
+/**
+ * @brief 根据裁判系统和电容剩余容量对输出进行限制并设置电机参考值
+ *
+ */
+static void LimitChassisOutput()
+{
+    // 功率限制待添加
+    // referee_data->PowerHeatData.chassis_power;
+    // referee_data->PowerHeatData.chassis_power_buffer;
+    uint16_t tempPower = chassis_power_recv.chassis_power_mx * 100;
+    uint8_t data[8];
+    data[0] = tempPower >> 8 ;
+    data[1] = tempPower;
+    SuperCapSend(cap, data);
+    // motor_lf->motor_controller.current_PID.MaxOut = chassis_power_recv.motor_current_up[0];
+    // motor_rf->motor_controller.current_PID.MaxOut = chassis_power_recv.motor_current_up[1];
+    // motor_lb->motor_controller.current_PID.MaxOut = chassis_power_recv.motor_current_up[2];
+    // motor_rb->motor_controller.current_PID.MaxOut = chassis_power_recv.motor_current_up[3];
+    // motor_lf->motor_controller.current_PID.MaxOut_ = chassis_power_recv.motor_current_down[0];
+    // motor_rf->motor_controller.current_PID.MaxOut_ = chassis_power_recv.motor_current_down[1];
+    // motor_lb->motor_controller.current_PID.MaxOut_ = chassis_power_recv.motor_current_down[2];
+    // motor_rb->motor_controller.current_PID.MaxOut_ = chassis_power_recv.motor_current_down[3];
+    // 完成功率限制后进行电机参考输入设定
+    DJIMotorSetRef(motor_lf, vt_lf);
+    DJIMotorSetRef(motor_rf, vt_rf);
+    DJIMotorSetRef(motor_lb, vt_lb);
+    DJIMotorSetRef(motor_rb, vt_rb);
+    DJIMotorSetRef(yaw_motor, chassis_cmd_recv_3.yaw);
+}
+
+/**
+ * @brief 根据每个轮子的速度反馈,计算底盘的实际运动速度,逆运动解算
+ *        对于双板的情况,考虑增加来自底盘板IMU的数据
+ *
+ */
+static void EstimateSpeed()
+{
+    // 根据电机速度和陀螺仪的角速度进行解算,还可以利用加速度计判断是否打滑(如果有)
+    // chassis_feedback_data.vx vy wz =
+    //  ...
+}
+
+/* 机器人底盘控制核心任务 */
+void ChassisTask()
+{
+    // 后续增加没收到消息的处理(双板的情况)
+    // 获取新的控制信息
+#ifdef ONE_BOARD
+    SubGetMessage(chassis_sub, &chassis_cmd_recv);
+    SubGetMessage(chassis_power_sub, &chassis_power_recv);
+    SubGetMessage(gimbal_feed_sub, &gimbal_fetch_data);
+#endif
+#ifdef CHASSIS_BOARD
+    chassis_cmd_recv_1 = *(Chassis_Ctrl_Cmd_s_1 *)CANCommGet(chasiss_can_comm_1);
+    chassis_cmd_recv_2 = *(Chassis_Ctrl_Cmd_s_2 *)CANCommGet(chasiss_can_comm_2);
+    chassis_cmd_recv_3 = *(Chassis_Ctrl_Cmd_s_3 *)CANCommGet(chasiss_can_comm_3);
+    yaw_cmd_recv = *(Yaw_Ctrl_Cmd_s *)CANCommGet(yaw_can_comm);
+    yaw = yaw_cmd_recv.YawTotalAngle;
+    yaw_spd = yaw_cmd_recv.YawSPD;
+#endif // CHASSIS_BOARD
+
+    if (chassis_cmd_recv_3.chassis_mode == CHASSIS_ZERO_FORCE)
+    { // 如果出现重要模块离线或遥控器设置为急停,让电机停止
+        DJIMotorStop(motor_lf);
+        DJIMotorStop(motor_rf);
+        DJIMotorStop(motor_lb);
+        DJIMotorStop(motor_rb);
+        DJIMotorStop(yaw_motor);
+        buzzerc->alarm_state = ALARM_ON;
+    }
+    else
+    { // 正常工作
+        DJIMotorEnable(motor_lf);
+        DJIMotorEnable(motor_rf);
+        DJIMotorEnable(motor_lb);
+        DJIMotorEnable(motor_rb);
+        DJIMotorEnable(yaw_motor);
+        // DJIMotorEnablePower(motor_lf);
+        // DJIMotorEnablePower(motor_rf);
+        // DJIMotorEnablePower(motor_lb);
+        // DJIMotorEnablePower(motor_rb);
+        buzzerc->alarm_state = ALARM_OFF;
+    }
+
+    // 根据控制模式设定旋转速度
+    switch (chassis_cmd_recv_3.chassis_mode)
+    {
+    case CHASSIS_NO_FOLLOW: // 底盘不旋转,但维持全向机动,一般用于调整云台姿态
+        chassis_cmd_recv_2.wz = 0;
+        break;
+    case CHASSIS_FOLLOW_GIMBAL_YAW: // 跟随云台,不单独设置pid,以误差角度平方为速度输出
+        // chassis_cmd_recv.wz = -1.5 * chassis_cmd_recv.offset_angle * abs(chassis_cmd_recv.offset_angle) - REAL_WZ_RAT*gimbal_fetch_data.gimbal_imu_data.Gyro[2];
+        chassis_cmd_recv_2.wz = PIDCalculate(&chassis_follow_to_yaw_pid, chassis_cmd_recv_2.offset_angle, 0) - 0.5 * REAL_WZ_RAT * gimbal_fetch_data.gimbal_imu_data.Gyro[2];
+        break;
+    case CHASSIS_ROTATE: // 自旋,同时保持全向机动;当前wz维持定值,后续增加不规则的变速策略
+        chassis_cmd_recv_2.wz = 2000;
+        break;
+    default:
+        break;
+    }
+
+    // 根据云台和底盘的角度offset将控制量映射到底盘坐标系上
+    // 底盘逆时针旋转为角度正方向;云台命令的方向以云台指向的方向为x,采用右手系(x指向正北时y在正东)
+    static float sin_theta, cos_theta;
+    cos_theta = arm_cos_f32(chassis_cmd_recv_2.offset_angle * DEGREE_2_RAD);
+    sin_theta = arm_sin_f32(chassis_cmd_recv_2.offset_angle * DEGREE_2_RAD);
+    chassis_vx = chassis_cmd_recv_1.vx * cos_theta - chassis_cmd_recv_1.vy * sin_theta;
+    chassis_vy = chassis_cmd_recv_1.vx * sin_theta + chassis_cmd_recv_1.vy * cos_theta;
+
+    // 根据控制模式进行正运动学解算,计算底盘输出
+    MecanumCalculate();
+
+    // 根据裁判系统的反馈数据和电容数据对输出限幅并设定闭环参考值
+    LimitChassisOutput();
+
+    // 根据电机的反馈速度和IMU(如果有)计算真实速度
+    EstimateSpeed();
+
+    // // 获取裁判系统数据   建议将裁判系统与底盘分离，所以此处数据应使用消息中心发送
+    // // 我方颜色id小于7是红色,大于7是蓝色,注意这里发送的是对方的颜色, 0:blue , 1:red
+    // chassis_feedback_data.enemy_color = referee_data->GameRobotState.robot_id > 7 ? 1 : 0;
+    // // 当前只做了17mm热量的数据获取,后续根据robot_def中的宏切换双枪管和英雄42mm的情况
+    // chassis_feedback_data.bullet_speed = referee_data->GameRobotState.shooter_id1_17mm_speed_limit;
+    // chassis_feedback_data.rest_heat = referee_data->PowerHeatData.shooter_heat0;
+
+    ui_data.chassis_mode = chassis_cmd_recv_3.chassis_mode;
+    float_uint16_t temp;
+    temp.f[0] = cap->cap_msg.cvol;
+    ui_data.Chassis_Power_Data.chassis_power_mx = (temp.u[1]-16256)/24;
+
+    //referee_data->GameRobotState.robot_id
+    //referee_data->GameRobotState.robot_level
+    //referee_data->GameRobotState.shooter_barrel_heat_limit
+    //referee_data->PowerHeatData.shooter_17mm_1_barrel_heat
+
+    // chassis_feedback_data.rest_heat = (referee_data->GameRobotState.shooter_barrel_heat_limit - referee_data->PowerHeatData.shooter_17mm_1_barrel_heat) / referee_data->GameRobotState.shooter_barrel_heat_limit;
+
+    // chassis_feedback_data.chassis_level = referee_data->GameRobotState.robot_level;
+    // chassis_feedback_data.chassis_power_limit = referee_data->GameRobotState.chassis_power_limit;
+
+    // chassis_feedback_data.chassis_level = 1;
+    // chassis_feedback_data.chassis_power_limit = 45; // 20A
+
+    // chassis_feedback_data.chassis_power = cap->cap_msg.power;
+    // chassis_feedback_data.chassis_cap_current = cap->cap_msg.current;
+
+    // chassis_feedback_data.motor_speed[0] = motor_lf->measure.speed_aps / 6;
+    // chassis_feedback_data.motor_speed[1] = motor_rf->measure.speed_aps / 6;
+    // chassis_feedback_data.motor_speed[2] = motor_lb->measure.speed_aps / 6;
+    // chassis_feedback_data.motor_speed[3] = motor_rb->measure.speed_aps / 6;
+
+    // chassis_feedback_data.motor_current[0] = motor_lf->measure.real_current;
+    // chassis_feedback_data.motor_current[1] = motor_rf->measure.real_current;
+    // chassis_feedback_data.motor_current[2] = motor_lb->measure.real_current;
+    // chassis_feedback_data.motor_current[3] = motor_rb->measure.real_current;
+
+    real_wz = chassis_cmd_recv_2.wz / REAL_WZ_RAT;
+    chassis_feedback_data.yaw_motor_single_round_angle = yaw_motor->measure.angle_single_round;
+    // 推送反馈消息
+#ifdef ONE_BOARD
+    PubPushMessage(chassis_pub, (void *)&chassis_feedback_data);
+#endif
+#ifdef CHASSIS_BOARD
+    static uint8_t i;
+    i++;
+    if(i==2)
+    {
+        CANCommSend(chasiss_can_comm_1, (void *)&chassis_feedback_data);
+        i=0;
+    }
+    
+#endif // CHASSIS_BOARD
+}
